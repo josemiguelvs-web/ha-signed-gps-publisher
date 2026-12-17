@@ -1,0 +1,22 @@
+name: Signed GPS Publisher
+version: "0.1.0"
+slug: signed_gps_publisher
+description: Comprueba y prepara actualizaciones firmadas del registrador GPS.
+arch: [aarch64, amd64]
+init: false
+boot: manual
+startup: application
+map:
+  - type: homeassistant_config
+    read_only: false
+    path: /ha-config
+options:
+  repository: ""
+  github_token: ""
+  public_key: ""
+  apply: false
+schema:
+  repository: str
+  github_token: password
+  public_key: str
+  apply: bool
