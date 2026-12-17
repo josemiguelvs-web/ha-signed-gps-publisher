@@ -1,5 +1,6 @@
 """Outbound-only publisher: no inbound server, HA token or restart."""
 import base64
+from contextlib import ExitStack, contextmanager
 import ctypes
 import fcntl
 import hashlib
@@ -12,10 +13,15 @@ import stat
 import subprocess
 import tempfile
 import time
+from uuid import uuid4
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 PREFIX = "knaus-gps-v"
 NAMES = ("__init__.py", "manifest.json")
+WEB_VERSIONS = {
+    # Install the dependency before the module that imports it.
+    (0, 4, 0): ("knaus-phone-wizard-v040.js", "knaus-gps-routes-v040.js"),
+}
 LIMIT = 512 * 1024
 API = "https://api.github.com/repos/"
 
@@ -39,10 +45,20 @@ def read_bundle(raw, tag, repository):
     obj = json.loads(raw)
     if (not isinstance(obj, dict) or obj.get("repo") != repository
         or not re.fullmatch(r"[a-f0-9]{40}", str(obj.get("sha")))
-        or not isinstance(obj.get("files"), dict) or set(obj["files"]) != set(NAMES)):
+        or not isinstance(obj.get("files"), dict)):
         raise ValueError("paquete fuera de alcance")
     v = version(obj.get("version"))
-    data = {n: base64.b64decode(obj["files"][n], validate=True) for n in NAMES}
+    if v >= (0, 4, 0) and v not in WEB_VERSIONS:
+        raise ValueError("versión del paquete web no admitida")
+    web_files = WEB_VERSIONS.get(v, ())
+    names = NAMES + web_files
+    if set(obj["files"]) != set(names):
+        raise ValueError("archivos no permitidos o incompletos")
+    data = {n: base64.b64decode(obj["files"][n], validate=True) for n in names}
+    for name in web_files:
+        content = data[name].decode("utf-8")
+        if not content.strip() or "\x00" in content:
+            raise ValueError("recurso web vacío o no válido")
     if tag != PREFIX + obj["version"] or manifest(data["manifest.json"]) != v:
         raise ValueError("versiones no coinciden")
     compile(data["__init__.py"], "__init__.py", "exec")
@@ -152,6 +168,121 @@ def exchange(a, b):
         raise OSError(error, os.strerror(error))
 
 
+
+class AssetConflict(ValueError):
+    """The selected web path cannot safely accept an asset."""
+
+
+def asset_present(directory_fd, name, body):
+    """Check a fixed existing asset without following links or opening pipes."""
+    try:
+        info = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    if not stat.S_ISREG(info.st_mode) or info.st_size != len(body):
+        raise AssetConflict("recurso distinto o no regular")
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory_fd)
+    except OSError as exc:
+        raise AssetConflict("no se pudo leer el recurso sin seguir enlaces") from exc
+    with os.fdopen(fd, "rb") as file:
+        opened = os.fstat(file.fileno())
+        if not stat.S_ISREG(opened.st_mode) or file.read(len(body) + 1) != body:
+            raise AssetConflict("recurso existente distinto")
+    return True
+
+
+def open_www(www):
+    try:
+        return os.open(www, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        raise
+    except NotADirectoryError as exc:
+        raise AssetConflict("la carpeta www no es un directorio normal") from exc
+
+
+def unlink_asset_if_owned(directory_fd, name, identity):
+    try:
+        entry = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+        if (entry.st_dev, entry.st_ino) == identity:
+            os.unlink(name, dir_fd=directory_fd)
+    except FileNotFoundError:
+        pass
+
+
+def rmdir_if_empty(www, identity):
+    try:
+        entry = www.lstat()
+        if (entry.st_dev, entry.st_ino) == identity:
+            www.rmdir()
+    except OSError:
+        # Never remove a non-empty or replaced directory as part of rollback.
+        pass
+
+
+def add_asset(directory_fd, name, body, cleanup):
+    if asset_present(directory_fd, name, body):
+        return
+    temp = ".knaus-gps-asset-" + uuid4().hex
+    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                 0o644, dir_fd=directory_fd)
+    try:
+        with os.fdopen(fd, "wb") as file:
+            file.write(body)
+            file.flush()
+            os.fchmod(file.fileno(), 0o644)
+            os.fsync(file.fileno())
+            info = os.fstat(file.fileno())
+            identity = (info.st_dev, info.st_ino)
+        try:
+            os.link(temp, name, src_dir_fd=directory_fd, dst_dir_fd=directory_fd,
+                    follow_symlinks=False)
+        except FileExistsError:
+            if not asset_present(directory_fd, name, body):
+                raise AssetConflict("el recurso cambió durante la preparación") from None
+        else:
+            cleanup.callback(unlink_asset_if_owned, directory_fd, name, identity)
+    finally:
+        os.unlink(temp, dir_fd=directory_fd)
+
+
+@contextmanager
+def prepare_assets(root, web, write):
+    """Verify or stage only allowlisted, immutable files; never edit Lovelace."""
+    if not web:
+        yield
+        return
+    www = root / "www"
+    with ExitStack() as root_cleanup:
+        try:
+            directory_fd = open_www(www)
+        except FileNotFoundError:
+            if not write:
+                yield
+                return
+            try:
+                www.mkdir(mode=0o755)
+            except FileExistsError:
+                pass
+            else:
+                created = www.lstat()
+                root_cleanup.callback(rmdir_if_empty, www, (created.st_dev, created.st_ino))
+                sync_dir(root)
+            directory_fd = open_www(www)
+        try:
+            for name, body in web.items():
+                asset_present(directory_fd, name, body)
+            with ExitStack() as owned:
+                if write:
+                    for name, body in web.items():
+                        add_asset(directory_fd, name, body, owned)
+                    os.fsync(directory_fd)
+                yield
+                owned.pop_all()
+                root_cleanup.pop_all()
+        finally:
+            os.close(directory_fd)
+
 def apply(root, backups, raw, signature, key, tag, repository, write=False):
     verify(raw, signature, key)
     v, data = read_bundle(raw, tag, repository)
@@ -159,15 +290,22 @@ def apply(root, backups, raw, signature, key, tag, repository, write=False):
     current = manifest((dest / "manifest.json").read_bytes())
     if v <= current:
         return "versión ya instalada o anterior; sin cambios"
-    if not write:
-        return f"{tag}: firma y contenido válidos; simulación sin cambios"
+    web = {name: data[name] for name in WEB_VERSIONS.get(v, ())}
+    with prepare_assets(root.resolve(strict=True), web, write):
+        if not write:
+            return f"{tag}: firma y contenido válidos; simulación sin cambios"
+        install_component(dest, backups, raw, data, current)
+    return f"{tag}: archivos preparados; reinicio manual pendiente"
+
+
+def install_component(dest, backups, raw, data, current):
     # La copia y el staging excluyen toda la configuración ajena a la integración.
     with tempfile.TemporaryDirectory(prefix=".knaus-gps-", dir=dest.parent) as tmp:
         stage = Path(tmp) / "candidate"
         shutil.copytree(dest, stage, symlinks=True, ignore=shutil.ignore_patterns("__pycache__"))
-        for name, body in data.items():
+        for name in NAMES:
             with (stage / name).open("wb") as file:
-                file.write(body)
+                file.write(data[name])
                 file.flush()
                 os.fsync(file.fileno())
         sync_dir(stage)
@@ -196,7 +334,6 @@ def apply(root, backups, raw, signature, key, tag, repository, write=False):
             # La copia privada se conserva aun si el almacenamiento falla.
             exchange(dest, stage)
             raise
-    return f"{tag}: archivos preparados; reinicio manual pendiente"
 
 
 class Diagnostic(RuntimeError):
@@ -222,6 +359,8 @@ def stage(name, action):
         detail = "ruta o archivo no encontrado"
     except PermissionError:
         detail = "sin permiso para leer o escribir la ruta"
+    except AssetConflict:
+        detail = "conflicto en www; no se ha sobrescrito ningún recurso"
     except (ValueError, KeyError, TypeError, SyntaxError):
         detail = "datos o formato no válidos"
     except OSError:
@@ -260,7 +399,7 @@ def poll(config):
 
 def run():
     config = json.loads(Path("/data/options.json").read_text())
-    print("Signed GPS Publisher 0.1.1; " + ("escritura habilitada" if config.get("apply") is True
+    print("Signed GPS Publisher 0.1.2; " + ("escritura habilitada" if config.get("apply") is True
                                                 else "modo simulación"), flush=True)
     last = None
     with Path("/data/gps-publish.lock").open("a") as lock:
