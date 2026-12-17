@@ -199,36 +199,80 @@ def apply(root, backups, raw, signature, key, tag, repository, write=False):
     return f"{tag}: archivos preparados; reinicio manual pendiente"
 
 
-def poll(config):
-    repository = config["repository"]
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]{1,100}", repository) or repository.rsplit("/", 1)[1] in (".", ".."):
-        raise ValueError("repositorio no válido")
-    token = config["github_token"]
-    public_key = config["public_key"].replace("\\n", "\n")
-    root = Path("/ha-config")
-    installed = manifest((checked_directory(root) / "manifest.json").read_bytes())
-    selected = choose(json.loads(api_get(repository, "/releases?per_page=30", token)), installed)
-    if selected is None:
-        return "sin versión nueva"
-    tag, assets = selected
-    raw, signature = [api_get(repository, f"/releases/assets/{assets[n]}", token, asset=True)
-                      for n in ("knaus-gps.json", "knaus-gps.sig")]
-    return apply(root, Path("/data/gps-backups"), raw, signature, public_key, tag, repository, config["apply"] is True)
+class Diagnostic(RuntimeError):
+    """Fixed, safe operator message; never include original exception text."""
 
+
+def stage(name, action):
+    from urllib.error import HTTPError, URLError
+    try:
+        return action()
+    except HTTPError as e:
+        if e.code == 401:
+            detail = "credencial no válida o caducada (HTTP 401)"
+        elif e.code == 403:
+            detail = "GitHub deniega el acceso o limita peticiones (HTTP 403)"
+        elif e.code == 404:
+            detail = "recurso no visible; comprueba el repositorio y Contents: Read-only (HTTP 404)"
+        else:
+            detail = f"GitHub respondió HTTP {e.code}"
+    except (TimeoutError, URLError):
+        detail = "no se pudo conectar por HTTPS"
+    except FileNotFoundError:
+        detail = "ruta o archivo no encontrado"
+    except PermissionError:
+        detail = "sin permiso para leer o escribir la ruta"
+    except (ValueError, KeyError, TypeError, SyntaxError):
+        detail = "datos o formato no válidos"
+    except OSError:
+        detail = "error de lectura o escritura"
+    except Exception:
+        detail = "error interno"
+    raise Diagnostic(f"{name}: {detail}") from None
+
+
+def poll(config):
+    repository = config.get("repository")
+    if not isinstance(repository, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]{1,100}", repository) or repository.rsplit("/", 1)[1] in (".", ".."):
+        raise Diagnostic("Configuración: repository debe tener formato propietario/repositorio, sin espacios")
+    token = config.get("github_token")
+    if not isinstance(token, str) or not token or any(ord(c) < 33 or ord(c) > 126 for c in token):
+        raise Diagnostic("Configuración: github_token vacío o con espacios o saltos de línea")
+    raw_key = config.get("public_key")
+    if not isinstance(raw_key, str) or not raw_key.strip():
+        raise Diagnostic("Configuración: public_key vacío")
+    public_key = raw_key.replace(chr(92) + "n", chr(10))
+    root = Path("/ha-config")
+    dest = stage("Configuración de Home Assistant (custom_components/knaus_routes)", lambda: checked_directory(root))
+    installed = stage("Manifest del registrador instalado", lambda: manifest((dest / "manifest.json").read_bytes()))
+    releases = stage("Lectura de versiones en GitHub",
+                     lambda: json.loads(api_get(repository, "/releases?per_page=30", token)))
+    selected = stage("Selección del paquete GPS", lambda: choose(releases, installed))
+    if selected is None:
+        return "GitHub accesible; sin versión nueva"
+    tag, assets = selected
+    raw, signature = stage("Descarga del paquete y su firma",
+                           lambda: [api_get(repository, f"/releases/assets/{assets[n]}", token, asset=True)
+                                    for n in ("knaus-gps.json", "knaus-gps.sig")])
+    return stage("Verificación y preparación GPS",
+                 lambda: apply(root, Path("/data/gps-backups"), raw, signature,
+                               public_key, tag, repository, config["apply"] is True))
 
 def run():
     config = json.loads(Path("/data/options.json").read_text())
-    if not config.get("github_token") or not config.get("public_key"):
-        raise SystemExit("Faltan las credenciales de lectura y la clave pública.")
+    print("Signed GPS Publisher 0.1.1; " + ("escritura habilitada" if config.get("apply") is True
+                                                else "modo simulación"), flush=True)
     last = None
     with Path("/data/gps-publish.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         while True:
             try:
                 status = poll(config)
-            except Exception as e:
+            except Diagnostic as e:
+                status = "Publicación no aplicada. " + str(e)
+            except Exception:
                 # No registrar URLs de descarga, claves, contenidos ni coordenadas.
-                status = "Publicación no aplicada: " + type(e).__name__
+                status = "Publicación no aplicada. Error interno."
             if status != last:
                 print(status, flush=True)
                 last = status

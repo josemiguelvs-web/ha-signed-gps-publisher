@@ -1,5 +1,5 @@
 name: Signed GPS Publisher
-version: "0.1.0"
+version: "0.1.1"
 slug: signed_gps_publisher
 description: Comprueba y prepara actualizaciones firmadas del registrador GPS.
 arch: [aarch64, amd64]
